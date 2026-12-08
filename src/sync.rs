@@ -1,6 +1,6 @@
 use std::{
     cell::UnsafeCell,
-    sync::{mpsc::Receiver, Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, mpsc::Receiver},
     thread,
     time::Duration,
 };
@@ -253,13 +253,15 @@ pub fn fire_and_forget_polling_task<F>(interval: Duration, task: F)
 where
     F: Fn() + Send + 'static,
 {
-    thread::spawn(move || loop {
-        task();
+    thread::spawn(move || {
+        loop {
+            task();
 
-        // There's no need to support a fast exit here, because there is no handle head for this
-        // thread. Instead, we rely on that rust will kill the thread when the exe exits. This is
-        // safe, because if a clean exit was needed the other offerings of the crate would be used.
-        thread::sleep(interval);
+            // There's no need to support a fast exit here, because there is no handle head for this
+            // thread. Instead, we rely on that rust will kill the thread when the exe exits. This is
+            // safe, because if a clean exit was needed the other offerings of the crate would be used.
+            thread::sleep(interval);
+        }
     });
 }
 
@@ -270,8 +272,10 @@ pub fn self_updating_fire_and_forget_polling_task<F>(task: F)
 where
     F: Fn() -> Duration + Send + 'static,
 {
-    thread::spawn(move || loop {
-        thread::sleep(task());
+    thread::spawn(move || {
+        loop {
+            thread::sleep(task());
+        }
     });
 }
 
@@ -282,10 +286,12 @@ where
     D: Fn() -> Duration + Send + 'static,
     F: Fn() + Send + 'static,
 {
-    thread::spawn(move || loop {
-        task();
+    thread::spawn(move || {
+        loop {
+            task();
 
-        thread::sleep(interval_fetcher());
+            thread::sleep(interval_fetcher());
+        }
     });
 }
 
