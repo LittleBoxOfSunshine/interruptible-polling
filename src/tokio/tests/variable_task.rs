@@ -1,4 +1,3 @@
-use crate::tokio::PollingTaskBuilder;
 use std::{
     sync::{
         atomic::{AtomicU64, Ordering::SeqCst},
@@ -6,6 +5,8 @@ use std::{
     },
     time::Duration,
 };
+
+use crate::tokio::PollingTaskBuilder;
 
 #[tokio::test]
 async fn update_observed_on_next_poll_with_early_exit() {
@@ -67,6 +68,7 @@ async fn slow_poll_exits_early() {
                             if !checker.is_running() {
                                 break;
                             }
+                            tokio::task::yield_now().await;
                         }
 
                         tx_exit_clone

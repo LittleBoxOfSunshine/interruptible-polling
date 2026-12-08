@@ -1,4 +1,3 @@
-use crate::sync::{PollingTaskBuilder, PollingTaskHandle};
 use std::{
     sync::{
         atomic::{AtomicU64, Ordering::SeqCst},
@@ -7,6 +6,8 @@ use std::{
     thread::sleep,
     time::Duration,
 };
+
+use crate::sync::{PollingTaskBuilder, PollingTaskHandle};
 
 #[test]
 fn cancel() {
