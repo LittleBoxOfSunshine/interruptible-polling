@@ -1,4 +1,3 @@
-use crate::sync::PollingTaskBuilder;
 use std::{
     sync::{
         atomic::{AtomicU64, Ordering::SeqCst},
@@ -6,6 +5,8 @@ use std::{
     },
     time::Duration,
 };
+
+use crate::sync::PollingTaskBuilder;
 
 #[tokio::test]
 async fn update_observed_on_next_poll_with_early_exit() {

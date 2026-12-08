@@ -1,7 +1,9 @@
-use crate::error::CancelPollingTaskTimeout;
 use std::{cell::UnsafeCell, future::Future, sync::Arc, time::Duration};
+
 use tokio::{select, sync::Notify};
 use tokio_util::sync::CancellationToken;
+
+use crate::error::CancelPollingTaskTimeout;
 
 #[must_use = "Dropping this handle will cancel the background task"]
 /// When [`PollingTaskHandle`] is dropped, the background thread is signaled to perform a clean exit

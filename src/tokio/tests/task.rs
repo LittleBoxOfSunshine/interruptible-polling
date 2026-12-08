@@ -1,4 +1,3 @@
-use crate::tokio::{PollingTaskBuilder, PollingTaskHandle};
 use std::{
     sync::{
         atomic::{AtomicU64, Ordering::SeqCst},
@@ -6,7 +5,10 @@ use std::{
     },
     time::Duration,
 };
+
 use tokio::time::sleep;
+
+use crate::tokio::{PollingTaskBuilder, PollingTaskHandle};
 
 #[tokio::test]
 async fn cancel() {

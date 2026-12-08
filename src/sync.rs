@@ -1,10 +1,11 @@
-use crate::error::CancelPollingTaskTimeout;
 use std::{
     cell::UnsafeCell,
     sync::{mpsc::Receiver, Arc, Condvar, Mutex},
     thread,
     time::Duration,
 };
+
+use crate::error::CancelPollingTaskTimeout;
 
 struct SharedState {
     active: Mutex<bool>,
