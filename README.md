@@ -6,6 +6,11 @@ General purpose polling tasks with RAII-driven fast clean exits.
 
 See [docs.rs](https://docs.rs/interruptible_polling) for full details.
 
+## Changes in 0.4.1
+
+Fixes the Tokio `TaskChecker::is_running()` result: it is now `true` while active and
+`false` after cancellation, matching the synchronous checker and the documented contract.
+
 ## License
 
 This project is licensed under either of

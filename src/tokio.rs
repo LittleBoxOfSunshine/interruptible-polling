@@ -99,7 +99,7 @@ impl TaskChecker {
     /// requested a clean exit. This should be checked periodically through iterative work. When
     /// false is returned, exit your closure as soon as possible.
     pub fn is_running(&self) -> bool {
-        self.cancellation_token.is_cancelled()
+        !self.cancellation_token.is_cancelled()
     }
 }
 

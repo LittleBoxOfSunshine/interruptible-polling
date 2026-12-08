@@ -14,6 +14,45 @@ async fn cancel() {
     let _test = task.cancel().await;
 }
 
+#[tokio::test]
+async fn checker_reports_running_until_cancel() {
+    let (checker, task) = task_with_observable_checker().await;
+    let cloned_checker = checker.clone();
+    assert!(checker.is_running());
+    assert!(cloned_checker.is_running());
+
+    task.cancel().await.unwrap();
+
+    assert!(!checker.is_running());
+    assert!(!cloned_checker.is_running());
+}
+
+#[tokio::test]
+async fn checker_reports_running_until_drop() {
+    let (checker, task) = task_with_observable_checker().await;
+    assert!(checker.is_running());
+
+    drop(task);
+
+    assert!(!checker.is_running());
+}
+
+async fn task_with_observable_checker() -> (crate::tokio::TaskChecker, PollingTaskHandle) {
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+    let task =
+        PollingTaskBuilder::new().task_with_checker(Duration::from_secs(5000), move |checker| {
+            let sender = sender.clone();
+            async move {
+                sender.send(checker).await.unwrap();
+            }
+        });
+    let checker = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .expect("polling task did not start")
+        .expect("polling task exited without sending its checker");
+    (checker, task)
+}
+
 async fn wait_case() -> (Arc<AtomicU64>, PollingTaskHandle) {
     let (counter, task) = get_task_and_timer(true);
     sleep(Duration::from_millis(50)).await;
@@ -134,13 +173,15 @@ async fn long_poll_exits_early() {
                 let tx_exit_clone = tx_exit.clone();
 
                 async move {
-                    if let Some(tx) = tx_clone.lock().unwrap().take() {
+                    let tx = tx_clone.lock().unwrap().take();
+                    if let Some(tx) = tx {
                         tx.send(true).unwrap();
 
                         loop {
                             if !checker.is_running() {
                                 break;
                             }
+                            tokio::task::yield_now().await;
                         }
 
                         tx_exit_clone

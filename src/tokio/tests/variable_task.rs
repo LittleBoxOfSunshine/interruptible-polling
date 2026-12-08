@@ -67,6 +67,7 @@ async fn slow_poll_exits_early() {
                             if !checker.is_running() {
                                 break;
                             }
+                            tokio::task::yield_now().await;
                         }
 
                         tx_exit_clone
