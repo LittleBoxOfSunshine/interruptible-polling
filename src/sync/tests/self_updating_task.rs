@@ -8,6 +8,35 @@ use std::{
 
 use crate::sync::PollingTaskBuilder;
 
+#[test]
+fn mutable_task_returns_next_interval_after_initial_delay() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut count = 0;
+    let delay = Duration::from_millis(30);
+    let start = std::time::Instant::now();
+    let task = PollingTaskBuilder::new()
+        .initial_delay(delay)
+        .wait_for_clean_exit(None)
+        .try_self_updating_task_with_checker(move |checker| {
+            assert!(checker.is_running());
+            count += 1;
+            tx.send((count, start.elapsed())).unwrap();
+            if count == 1 {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(60)
+            }
+        })
+        .unwrap();
+
+    let (count, elapsed) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(count, 1);
+    assert!(elapsed >= delay);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().0, 2);
+    task.cancel().unwrap();
+    assert!(rx.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn update_observed_on_next_poll_with_early_exit() {
     let counter = Arc::new(AtomicU64::new(0));

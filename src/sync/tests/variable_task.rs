@@ -8,6 +8,34 @@ use std::{
 
 use crate::sync::PollingTaskBuilder;
 
+#[test]
+fn mutable_task_and_interval_fetcher_preserve_call_order() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let interval_tx = tx.clone();
+    let mut intervals = [Duration::ZERO, Duration::from_secs(60)].into_iter();
+    let mut count = 0;
+    let task = PollingTaskBuilder::new()
+        .wait_for_clean_exit(None)
+        .try_variable_task_with_checker(
+            move || {
+                interval_tx.send("interval".to_owned()).unwrap();
+                intervals.next().unwrap()
+            },
+            move |checker| {
+                assert!(checker.is_running());
+                count += 1;
+                tx.send(format!("task {count}")).unwrap();
+            },
+        )
+        .unwrap();
+
+    for expected in ["task 1", "interval", "task 2", "interval"] {
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), expected);
+    }
+    task.cancel().unwrap();
+    assert!(rx.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn update_observed_on_next_poll_with_early_exit() {
     let counter = Arc::new(AtomicU64::new(0));
