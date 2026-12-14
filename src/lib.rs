@@ -30,14 +30,11 @@
 //!
 //! Synchronous callbacks accept `FnMut` and can own mutable polling state directly.
 //! Each synchronous builder constructor has a fallible `try_` variant that returns
-//! [`std::io::Result`] instead of panicking on thread creation failure. These use an
-//! unnamed [`std::thread::Builder`].
+//! [`std::io::Result`] instead of panicking on thread creation failure.
 //!
 //! If initialization already loaded the data, use
 //! [`initial_delay`][`sync::PollingTaskBuilder::initial_delay`] to wait before the first background
 //! poll. The delay is independent of later intervals, including for self-updating tasks.
-//! The default remains immediate-first execution. Subsequent intervals start after each
-//! callback finishes, so scheduling is fixed-delay rather than fixed-rate.
 //!
 //! ```
 //! use interruptible_polling::sync::{PollingTaskBuilder, PollingTaskHandle};
