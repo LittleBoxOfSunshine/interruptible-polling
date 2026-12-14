@@ -1,6 +1,9 @@
 use std::{
-    cell::UnsafeCell,
-    sync::{Arc, Condvar, Mutex, mpsc::Receiver},
+    io,
+    sync::{
+        Arc, Condvar, Mutex,
+        mpsc::{Receiver, RecvTimeoutError},
+    },
     thread,
     time::Duration,
 };
@@ -12,12 +15,22 @@ struct SharedState {
     signal: Arc<Condvar>,
 }
 
+impl SharedState {
+    fn wait(&self, duration: Duration) -> bool {
+        let (active, _) = self
+            .signal
+            .wait_timeout_while(self.active.lock().unwrap(), duration, |active| *active)
+            .unwrap();
+        *active
+    }
+}
+
 #[must_use = "Dropping this handle will cancel the background task"]
 /// When [`PollingTaskHandle`] is dropped, the background thread is signaled to perform a clean exit
 /// at the first available opportunity. If the thread is currently sleeping, this will occur almost
 /// immediately. If the closure is still running, it will happen immediately after the closure
-/// finishes. The task joins on the background thread as a best-effort clean exit. Whether this is a
-/// blocking operation depends on how the handle was configured by [`PollingTaskBuilder`].
+/// finishes. By default, cancellation only signals shutdown and does not wait for the closure.
+/// Waiting for completion is opt-in via [`PollingTaskBuilder::wait_for_clean_exit`].
 ///
 /// If the handle is configured to track exit with timeout and a timeout occurs, the drop will panic!
 ///
@@ -25,31 +38,37 @@ struct SharedState {
 pub struct PollingTaskHandle {
     receiver: Receiver<()>,
     shared_state: Arc<SharedState>,
+    wait_for_clean_exit: bool,
     timeout: Option<Duration>,
 }
 
 impl PollingTaskHandle {
     /// Cancel the task now, allowing the caller to decide how to handle timeout errors instead of
-    /// panicking at drop time. If you haven't configured the handle to monitor for exit with
-    /// timeout, it's unlikely that this function is useful.
+    /// panicking at drop time. Like dropping the handle, this only waits if configured with
+    /// [`PollingTaskBuilder::wait_for_clean_exit`].
     pub fn cancel(mut self) -> Result<(), CancelPollingTaskTimeout> {
         self.cancel_impl()
     }
 
     fn cancel_impl(&mut self) -> Result<(), CancelPollingTaskTimeout> {
-        if *self.shared_state.active.lock().unwrap() {
-            *self.shared_state.active.lock().unwrap() = false;
+        let was_active = {
+            let mut active = self.shared_state.active.lock().unwrap();
+            std::mem::replace(&mut *active, false)
+        };
+        if was_active {
             self.shared_state.signal.notify_one();
 
-            match self.timeout {
-                None => {
-                    // If Err, the thread died before it could signal. There's nothing to handle
-                    // here, we're just waiting until the thread exits.
-                    let _ = self.receiver.recv();
-                }
-                Some(timeout) => {
-                    if self.receiver.recv_timeout(timeout).is_err() {
-                        return Err(CancelPollingTaskTimeout);
+            if self.wait_for_clean_exit {
+                match self.timeout {
+                    None => {
+                        // Disconnection also means the worker has exited (possibly by panicking).
+                        let _ = self.receiver.recv();
+                    }
+                    Some(timeout) => {
+                        if let Err(RecvTimeoutError::Timeout) = self.receiver.recv_timeout(timeout)
+                        {
+                            return Err(CancelPollingTaskTimeout);
+                        }
                     }
                 }
             }
@@ -65,13 +84,6 @@ impl Drop for PollingTaskHandle {
             .expect("Polling thread didn't signal exit within timeout");
     }
 }
-
-/// We use an [`UnsafeCell`] to provide interior mutability where closure usage precludes the compiler
-/// from seeing the usage is safe. Unsafe blocks aren't enough though, as the Arc won't implement
-/// Sync. This wrapper type addresses that.
-struct IntervalCell(UnsafeCell<Duration>);
-
-unsafe impl Sync for IntervalCell {}
 
 #[derive(Clone)]
 /// Allows the polling task to check if a request to exit was received mid-execution. The task
@@ -95,18 +107,32 @@ impl<'a> TaskChecker<'a> {
     }
 }
 
+/// Configures a background polling thread with mutable callbacks.
+///
+/// Tasks execute immediately by default, then wait for their interval after each invocation.
+/// Use [`Self::initial_delay`] to wait before the first invocation as well.
+/// Cancellation is nonblocking unless [`Self::wait_for_clean_exit`] is enabled.
+///
+/// Each task constructor has a `try_` counterpart returning [`io::Result`] on thread spawn
+/// failure. The original constructors panic on spawn failure, like [`thread::spawn`].
 #[derive(Default)]
 pub struct PollingTaskBuilder {
     wait_for_clean_exit: bool,
     timeout: Option<Duration>,
+    initial_delay: Duration,
 }
 
 impl PollingTaskBuilder {
     pub fn new() -> Self {
-        Self {
-            wait_for_clean_exit: false,
-            timeout: None,
-        }
+        Self::default()
+    }
+
+    /// Waits before the first invocation. The default is zero (execute immediately).
+    /// This delay is independent of subsequent intervals and is interrupted by cancellation.
+    /// For self-updating tasks, it supplies the delay before the task returns its first interval.
+    pub fn initial_delay(mut self, delay: Duration) -> Self {
+        self.initial_delay = delay;
+        self
     }
 
     /// Configures the final handle to track the exit of the background task when cancelled or
@@ -118,10 +144,9 @@ impl PollingTaskBuilder {
         self
     }
 
-    fn into_polling_task_handle<D, F>(self, interval_fetcher: D, task: F) -> PollingTaskHandle
+    fn try_into_polling_task_handle<F>(self, mut task: F) -> io::Result<PollingTaskHandle>
     where
-        D: Fn() -> Duration + Send + 'static,
-        F: Fn(&TaskChecker) + Send + 'static,
+        F: FnMut(&TaskChecker) -> Duration + Send + 'static,
     {
         let (sender, receiver) = std::sync::mpsc::channel();
         let signal = Arc::new(Condvar::new());
@@ -131,43 +156,40 @@ impl PollingTaskBuilder {
         });
         let shared_state_clone = shared_state.clone();
 
-        let _thread_handle = thread::spawn(move || {
+        thread::Builder::new().spawn(move || {
             let checker = TaskChecker::new(&shared_state_clone);
-            loop {
-                task(&checker);
-
-                let interval = interval_fetcher();
-                let result = shared_state_clone
-                    .signal
-                    .wait_timeout_while(
-                        shared_state_clone.active.lock().unwrap(),
-                        interval,
-                        |&mut active| active,
-                    )
-                    .unwrap();
-
-                if !result.1.timed_out() {
-                    break;
-                }
+            let mut delay = self.initial_delay;
+            while shared_state_clone.wait(delay) {
+                delay = task(&checker);
             }
 
             // If owning thread is down, there's nothing we need to signal.
             let _ = sender.send(());
-        });
+        })?;
 
-        PollingTaskHandle {
+        Ok(PollingTaskHandle {
             receiver,
             shared_state,
+            wait_for_clean_exit: self.wait_for_clean_exit,
             timeout: self.timeout,
-        }
+        })
     }
 
     /// General purpose RAII polling task that executes a closure with a given frequency.
     pub fn task<F>(self, interval: Duration, task: F) -> PollingTaskHandle
     where
-        F: Fn() + Send + 'static,
+        F: FnMut() + Send + 'static,
     {
-        self.task_with_checker(interval, move |_checker| task())
+        self.try_task(interval, task)
+            .expect("Failed to spawn polling thread")
+    }
+
+    /// Fallible version of [`Self::task`]. Returns the OS error if the thread cannot be spawned.
+    pub fn try_task<F>(self, interval: Duration, mut task: F) -> io::Result<PollingTaskHandle>
+    where
+        F: FnMut() + Send + 'static,
+    {
+        self.try_task_with_checker(interval, move |_| task())
     }
 
     /// General purpose RAII polling task that executes a closure capable of early exiting with a
@@ -176,10 +198,26 @@ impl PollingTaskBuilder {
     /// a clean exit.
     pub fn task_with_checker<F>(self, interval: Duration, task: F) -> PollingTaskHandle
     where
-        F: Fn(&TaskChecker) + Send + 'static,
+        F: FnMut(&TaskChecker) + Send + 'static,
     {
-        let interval_fetcher = move || interval;
-        self.into_polling_task_handle(interval_fetcher, move |checker| task(checker))
+        self.try_task_with_checker(interval, task)
+            .expect("Failed to spawn polling thread")
+    }
+
+    /// Fallible version of [`Self::task_with_checker`].
+    /// Returns the OS error if the thread cannot be spawned.
+    pub fn try_task_with_checker<F>(
+        self,
+        interval: Duration,
+        mut task: F,
+    ) -> io::Result<PollingTaskHandle>
+    where
+        F: FnMut(&TaskChecker) + Send + 'static,
+    {
+        self.try_into_polling_task_handle(move |checker| {
+            task(checker);
+            interval
+        })
     }
 
     /// Executes a closure with a given frequency where the closure knows the next interval period.
@@ -187,9 +225,19 @@ impl PollingTaskBuilder {
     /// setting for how often to poll the file.
     pub fn self_updating_task<F>(self, task: F) -> PollingTaskHandle
     where
-        F: Fn() -> Duration + Send + 'static,
+        F: FnMut() -> Duration + Send + 'static,
     {
-        self.self_updating_task_with_checker(move |_checker| task())
+        self.try_self_updating_task(task)
+            .expect("Failed to spawn polling thread")
+    }
+
+    /// Fallible version of [`Self::self_updating_task`].
+    /// Returns the OS error if the thread cannot be spawned.
+    pub fn try_self_updating_task<F>(self, mut task: F) -> io::Result<PollingTaskHandle>
+    where
+        F: FnMut() -> Duration + Send + 'static,
+    {
+        self.try_self_updating_task_with_checker(move |_| task())
     }
 
     /// Executes a closure with a given frequency where the closure knows the next interval period.
@@ -201,36 +249,44 @@ impl PollingTaskBuilder {
     /// a clean exit.
     pub fn self_updating_task_with_checker<F>(self, task: F) -> PollingTaskHandle
     where
-        F: Fn(&TaskChecker) -> Duration + Send + 'static,
+        F: FnMut(&TaskChecker) -> Duration + Send + 'static,
     {
-        // Initial value is never used, just put in default.
-        let interval = Arc::new(IntervalCell(UnsafeCell::new(Default::default())));
-        let interval_clone = interval.clone();
+        self.try_self_updating_task_with_checker(task)
+            .expect("Failed to spawn polling thread")
+    }
 
-        // SAFETY: The general implementation calls the passed task, *then* fetches the interval to
-        // determine how long to sleep for. This happens in the same thread (and function call, the
-        // poll 'proc'). This means that the access and potential mutation can't race.
-        let interval_fetcher = move || unsafe { (*interval_clone.0.get()).to_owned() };
-
-        self.into_polling_task_handle(interval_fetcher, move |checker| {
-            // SAFETY: The general implementation calls the passed task, *then* fetches the interval to
-            // determine how long to sleep for. This happens in the same thread (and function call, the
-            // poll 'proc'). This means that the access and potential mutation can't race.
-            unsafe {
-                let interval_ref = &mut *interval.0.get();
-                *interval_ref = task(checker);
-            }
-        })
+    /// Fallible version of [`Self::self_updating_task_with_checker`].
+    /// Returns the OS error if the thread cannot be spawned.
+    pub fn try_self_updating_task_with_checker<F>(self, task: F) -> io::Result<PollingTaskHandle>
+    where
+        F: FnMut(&TaskChecker) -> Duration + Send + 'static,
+    {
+        self.try_into_polling_task_handle(task)
     }
 
     /// Executes a closure with a remotely sourced, potentially variable interval rate. The interval
     /// rate is retrieved from the given closure on every iteration.
     pub fn variable_task<D, F>(self, interval_fetcher: D, task: F) -> PollingTaskHandle
     where
-        D: Fn() -> Duration + Send + 'static,
-        F: Fn() + Send + 'static,
+        D: FnMut() -> Duration + Send + 'static,
+        F: FnMut() + Send + 'static,
     {
-        self.into_polling_task_handle(interval_fetcher, move |_| task())
+        self.try_variable_task(interval_fetcher, task)
+            .expect("Failed to spawn polling thread")
+    }
+
+    /// Fallible version of [`Self::variable_task`].
+    /// Returns the OS error if the thread cannot be spawned.
+    pub fn try_variable_task<D, F>(
+        self,
+        interval_fetcher: D,
+        mut task: F,
+    ) -> io::Result<PollingTaskHandle>
+    where
+        D: FnMut() -> Duration + Send + 'static,
+        F: FnMut() + Send + 'static,
+    {
+        self.try_variable_task_with_checker(interval_fetcher, move |_| task())
     }
 
     /// Executes a closure with a remotely sourced, potentially variable interval rate. The interval
@@ -241,17 +297,35 @@ impl PollingTaskBuilder {
     /// a clean exit.
     pub fn variable_task_with_checker<D, F>(self, interval_fetcher: D, task: F) -> PollingTaskHandle
     where
-        D: Fn() -> Duration + Send + 'static,
-        F: Fn(&TaskChecker) + Send + 'static,
+        D: FnMut() -> Duration + Send + 'static,
+        F: FnMut(&TaskChecker) + Send + 'static,
     {
-        self.into_polling_task_handle(interval_fetcher, move |checker| task(checker))
+        self.try_variable_task_with_checker(interval_fetcher, task)
+            .expect("Failed to spawn polling thread")
+    }
+
+    /// Fallible version of [`Self::variable_task_with_checker`].
+    /// Returns the OS error if the thread cannot be spawned.
+    pub fn try_variable_task_with_checker<D, F>(
+        self,
+        mut interval_fetcher: D,
+        mut task: F,
+    ) -> io::Result<PollingTaskHandle>
+    where
+        D: FnMut() -> Duration + Send + 'static,
+        F: FnMut(&TaskChecker) + Send + 'static,
+    {
+        self.try_into_polling_task_handle(move |checker| {
+            task(checker);
+            interval_fetcher()
+        })
     }
 }
 
 /// General purpose RAII polling task that executes a closure with a given frequency.
-pub fn fire_and_forget_polling_task<F>(interval: Duration, task: F)
+pub fn fire_and_forget_polling_task<F>(interval: Duration, mut task: F)
 where
-    F: Fn() + Send + 'static,
+    F: FnMut() + Send + 'static,
 {
     thread::spawn(move || {
         loop {
@@ -268,9 +342,9 @@ where
 /// Executes a closure with a given frequency where the closure knows the next interval period.
 /// An example would be a polling thread monitoring for updates to a config file that includes a
 /// setting for how often to poll the file.
-pub fn self_updating_fire_and_forget_polling_task<F>(task: F)
+pub fn self_updating_fire_and_forget_polling_task<F>(mut task: F)
 where
-    F: Fn() -> Duration + Send + 'static,
+    F: FnMut() -> Duration + Send + 'static,
 {
     thread::spawn(move || {
         loop {
@@ -281,10 +355,10 @@ where
 
 /// Executes a closure with a remotely sourced, potentially variable interval rate. The interval
 /// rate is retrieved from the given closure on every iteration.
-pub fn variable_fire_and_forget_polling_task<D, F>(interval_fetcher: D, task: F)
+pub fn variable_fire_and_forget_polling_task<D, F>(mut interval_fetcher: D, mut task: F)
 where
-    D: Fn() -> Duration + Send + 'static,
-    F: Fn() + Send + 'static,
+    D: FnMut() -> Duration + Send + 'static,
+    F: FnMut() + Send + 'static,
 {
     thread::spawn(move || {
         loop {
