@@ -32,11 +32,16 @@ impl SharedState {
 /// finishes. By default, cancellation only signals shutdown and does not wait for the closure.
 /// Waiting for completion is opt-in via [`PollingTaskBuilder::wait_for_clean_exit`].
 ///
+/// The handle is [`Send`] and [`Sync`], so it can be stored directly in a shared owner such as
+/// an [`Arc`] without an external mutex. Cancellation still consumes the handle; sharing it does
+/// not provide cancellation through shared references. When owned through an `Arc`, dropping the
+/// last strong reference cancels the task.
+///
 /// If the handle is configured to track exit with timeout and a timeout occurs, the drop will panic!
 ///
 /// Any tracking is blocking, including when activated at drop time.
 pub struct PollingTaskHandle {
-    receiver: Receiver<()>,
+    receiver: Mutex<Receiver<()>>,
     shared_state: Arc<SharedState>,
     wait_for_clean_exit: bool,
     timeout: Option<Duration>,
@@ -59,14 +64,15 @@ impl PollingTaskHandle {
             self.shared_state.signal.notify_one();
 
             if self.wait_for_clean_exit {
+                // The wrapper provides Sync; get_mut uses exclusive borrowing instead of locking.
+                let receiver = self.receiver.get_mut().unwrap();
                 match self.timeout {
                     None => {
                         // Disconnection also means the worker has exited (possibly by panicking).
-                        let _ = self.receiver.recv();
+                        let _ = receiver.recv();
                     }
                     Some(timeout) => {
-                        if let Err(RecvTimeoutError::Timeout) = self.receiver.recv_timeout(timeout)
-                        {
+                        if let Err(RecvTimeoutError::Timeout) = receiver.recv_timeout(timeout) {
                             return Err(CancelPollingTaskTimeout);
                         }
                     }
@@ -168,7 +174,7 @@ impl PollingTaskBuilder {
         })?;
 
         Ok(PollingTaskHandle {
-            receiver,
+            receiver: Mutex::new(receiver),
             shared_state,
             wait_for_clean_exit: self.wait_for_clean_exit,
             timeout: self.timeout,

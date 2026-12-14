@@ -10,6 +10,12 @@ use std::{
 use crate::sync::{PollingTaskBuilder, PollingTaskHandle};
 
 #[test]
+fn handle_is_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<PollingTaskHandle>();
+}
+
+#[test]
 fn cancel() {
     let (_counter, task) = wait_case();
     let _test = task.cancel();
